@@ -7,7 +7,7 @@ parser = argparse.ArgumentParser(description='Parser For Arguments',
 
 # training control
 parser.add_argument('-snapshot_num', dest='snapshot_num', default=5, help='The snapshot number of the dataset')
-parser.add_argument('-dataset', dest='dataset', default='FB-Conflict', help='dataset name')
+parser.add_argument('-dataset', dest='dataset', default='ENTITY', help='dataset name')
 parser.add_argument('-gpu', dest='gpu', default=0)
 parser.add_argument('-loss_name', dest='loss_name', default='Margin', help='Margin: pairwise margin loss')
 parser.add_argument('-train_new', dest='train_new', default=True, help='True: Training on new facts; False: Training on all seen facts')
