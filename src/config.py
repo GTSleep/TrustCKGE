@@ -1,4 +1,5 @@
 DEFAULT_RECONSTRUCT_WEIGHT = 0.3
+DEFAULT_SCU_TOPK = 8
 
 
 def config(args):

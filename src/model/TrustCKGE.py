@@ -1,17 +1,20 @@
+from collections import defaultdict
 from itertools import islice
+from math import isfinite
 
 import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ..config import DEFAULT_SCU_TOPK
 from ..trust_checkpoint import EVIDENCE_VERSION
+from ..utils import training_edges, triple_tensor
 from .BaseModel import BaseModel
 from .TrustMAE import TrustMAE
 from .conflict_candidates import QueryMatchedConflicts
 from .trust_evidence import (
-    StructuralEvidence, gaussian_reference, gaussian_score, local_context, local_score,
-    residual, training_edges, triple_tensor,
+    StructuralEvidence, gaussian_reference, gaussian_score, local_context, local_score, residual,
 )
 
 
@@ -23,10 +26,16 @@ class TrustCKGE(BaseModel):
     def __init__(self, args, kg):
         super().__init__(args, kg)
         self.gcn = TrustMAE(args.num_layer)
+        self.w_s = nn.Parameter(self.rel_embeddings.new_tensor(
+            float(getattr(args, 'trust_struct_alpha', 0.5))).logit(eps=1e-6))
+        self.w_g = nn.Parameter(self.rel_embeddings.new_tensor(
+            float(getattr(args, 'trust_global_beta', 0.5))).logit(eps=1e-6))
         self.register_buffer('old_data_rel_embeddings', self.rel_embeddings.new_empty((0, args.emb_dim)))
         self.register_buffer('trust_evidence_version', torch.tensor(EVIDENCE_VERSION))
         self.suppressed_facts = set()
         self._conflicts = None
+        self._snapshot_plan = None
+        self._car_inputs = None
         self._structural_index = None
         self._verification_context = None
         self._historical_reference = None
@@ -36,15 +45,15 @@ class TrustCKGE(BaseModel):
         current = self.kg.snapshots[self.args.snapshot]
         upcoming = self.kg.snapshots[self.args.snapshot + 1]
         self.old_data_rel_embeddings = self.rel_embeddings.detach().clone()
-        relations = self.expand_rel_embedding_size().detach()
+        relations = self._new_embeddings(upcoming.num_rel)
         relations[:current.num_rel] = self.rel_embeddings
         if upcoming.num_rel > current.num_rel:
-            entities = self.expand_ent_embedding_size()
+            entities = self._new_embeddings(upcoming.num_ent)
             previous, _ = self.embedding('switch')
             entities[:current.num_ent] = previous
             _, reconstructed = self.gcn(entities, relations, upcoming.edge_index, upcoming.edge_type)
             relations[current.num_rel:] = reconstructed[current.num_rel:]
-        self.rel_embeddings = nn.Parameter(relations)
+        self.rel_embeddings = relations
 
     @torch.no_grad()
     def store_gcn_embedding(self):
@@ -53,59 +62,39 @@ class TrustCKGE(BaseModel):
         encoded, _ = self.gcn(entities, relations, snapshot.edge_index, snapshot.edge_type)
         self.register_buffer(f'gcn_ent_{self.args.snapshot}_embeddings', encoded)
 
+    @torch.no_grad()
     def parameter_cut(self):
-        with torch.no_grad():
-            num_ent = self.kg.snapshots[self.args.snapshot - 1].num_ent
-            temp_num_ent = self.kg.snapshots[0].num_ent
-            current_gcn_embedding = getattr(self, 'gcn_ent_{}_embeddings'.format(str(self.args.snapshot))).clone()
-            norm_B = torch.norm(current_gcn_embedding[:num_ent], p=2, dim=1).detach()
-            nonzero_maskB = norm_B > 0
-            norm_B = torch.where(nonzero_maskB, norm_B, torch.tensor(1.0))
+        snapshot = self.args.snapshot
+        num_ent = self.kg.snapshots[snapshot - 1].num_ent
+        current = getattr(self, f'gcn_ent_{snapshot}_embeddings')[:num_ent]
+        current_norm = current.norm(dim=1)
+        current_norm = torch.where(current_norm > 0, current_norm, 1.0)
 
-            all_cosine = None
-            gcn_ent_0_embeddings = getattr(self, 'gcn_ent_{}_embeddings'.format(str(0)))
-            dot_product = (current_gcn_embedding[:temp_num_ent] * gcn_ent_0_embeddings).sum(dim=1).detach()
-            norm_A = torch.norm(gcn_ent_0_embeddings, p=2, dim=1).detach()
-            temp_norm_B = norm_B[:temp_num_ent]
-            cosine_sim = dot_product / (norm_A * temp_norm_B)
-            if all_cosine is None:
-                cosine_sim = torch.unsqueeze(cosine_sim, dim=1)
-                all_cosine = torch.cat((cosine_sim, torch.zeros(num_ent - temp_num_ent, 1).to(self.args.device)), dim=0)
-
-            for index in range(1, self.args.snapshot):
-                gcn_ent_embeddings = getattr(self, 'gcn_ent_{}_embeddings'.format(str(index))).clone()
-                mask = np.ones(gcn_ent_embeddings.shape[0], dtype=bool)
+        similarities = []
+        for index in range(snapshot):
+            past = getattr(self, f'gcn_ent_{index}_embeddings')
+            if index:
+                mask = np.ones(len(past), dtype=bool)
                 mask[self.valid_vectors[index]] = False
-                gcn_ent_embeddings[mask] = 0
+                past = past.clone()
+                past[mask] = 0
+            past_norm = past.norm(dim=1)
+            if index:
+                past_norm = torch.where(past_norm > 0, past_norm, 1.0)
+            dot = (current[:len(past)] * past).sum(dim=1)
+            cosine = dot / (past_norm * current_norm[:len(past)])
+            similarities.append(F.pad(cosine, (0, num_ent - len(past))))
 
-                temp_num_ent = self.kg.snapshots[index].num_ent
-                dot_product = (current_gcn_embedding[:temp_num_ent] * gcn_ent_embeddings).sum(dim=1).detach()
-                norm_A = torch.norm(gcn_ent_embeddings, p=2, dim=1).detach()
-                nonzero_maskA = norm_A > 0
-                norm_A = torch.where(nonzero_maskA, norm_A, torch.tensor(1.0))
-                temp_norm_B = norm_B[:temp_num_ent]
-                cosine_sim = dot_product / (norm_A * temp_norm_B)
-
-                if all_cosine is not None:
-                    cosine_sim = torch.unsqueeze(cosine_sim, dim=1)
-                    cosine_sim = torch.cat((cosine_sim, torch.zeros(num_ent - temp_num_ent, 1).to(self.args.device)), dim=0)
-                    all_cosine = torch.cat((all_cosine, cosine_sim), dim=1)
-
-            all_cosine = all_cosine.cpu().numpy()
-            value = np.amax(all_cosine, axis=1)
-            max_indice = np.argmax(all_cosine, axis=1)
-            threshold = float(self.args.threshold)
-            valid_vectors = np.where(value < threshold)[0].tolist()
-            unvalid_vectors = np.where(value >= threshold)[0].tolist()
-            unvalid_to_oldIndex = max_indice[unvalid_vectors].tolist()
-
-            additional_indices = list(np.arange(num_ent, self.kg.snapshots[self.args.snapshot].num_ent))
-            self.valid_vectors.append(valid_vectors + additional_indices)
-            self.unvalid_vectors.append(unvalid_vectors)
-            self.unvalid_to_oldIndex.append(unvalid_to_oldIndex)
-
-            cut_expand_ent_embeddings = self.expand_ent_embeddings[self.valid_vectors[self.args.snapshot]]
-            self.expand_ent_embeddings = nn.Parameter(cut_expand_ent_embeddings)
+        scores = torch.stack(similarities, dim=1).cpu().numpy()
+        best = scores.max(axis=1)
+        threshold = float(self.args.threshold)
+        retained = np.flatnonzero(best < threshold).tolist()
+        reused = np.flatnonzero(best >= threshold).tolist()
+        retained.extend(range(num_ent, self.kg.snapshots[snapshot].num_ent))
+        self.valid_vectors.append(retained)
+        self.unvalid_vectors.append(reused)
+        self.unvalid_to_oldIndex.append(scores.argmax(axis=1)[reused].tolist())
+        self.expand_ent_embeddings = nn.Parameter(self.expand_ent_embeddings[retained])
 
     def _historical_reference_triples(self, snapshot):
         return self.kg.snapshots[snapshot - 1].train_all if snapshot > 0 else ()
@@ -118,6 +107,8 @@ class TrustCKGE(BaseModel):
                 self.kg.snapshots[snapshot].train_new,
             )
             self._structural_index = None
+            self._snapshot_plan = None
+            self._car_inputs = None
             self._verification_context = None
             self._historical_reference = None
         return self._conflicts[1]
@@ -127,9 +118,7 @@ class TrustCKGE(BaseModel):
         return self.norm_ent(entities), self.norm_rel(relations)
 
     def _get_verification_context(self, conflicts):
-        # Refresh current references and neighborhood aggregates once per training epoch.
-        key = (self.training, getattr(self.args, 'epoch', None))
-        if self._verification_context is not None and self._verification_context[0] == key:
+        if self._verification_context is not None and self._verification_context[0] == self.training:
             return self._verification_context[1]
 
         snapshot = self.kg.snapshots[self.args.snapshot]
@@ -146,15 +135,11 @@ class TrustCKGE(BaseModel):
             self._historical_reference = gaussian_reference(history, *historical_embeddings)
 
         bundle = entities, relations, context, current_reference
-        self._verification_context = key, bundle
+        self._verification_context = self.training, bundle
         return bundle
 
     @torch.no_grad()
-    def multi_scale_verification(self, triples):
-        if len(triples) == 0:
-            empty = self.rel_embeddings.new_empty(0)
-            return empty, dict.fromkeys(self.EVIDENCE_CHANNELS, empty)
-
+    def _evidence_components(self, triples):
         conflicts = self.conflict_discovery()
         entities, relations, context, current_ref = self._get_verification_context(conflicts)
         if self._structural_index is None:
@@ -170,17 +155,30 @@ class TrustCKGE(BaseModel):
             [fact in conflicts.historical or fact in conflicts.fresh for fact in facts],
             device=entities.device,
         )
-        local = local_score(tensor, entities, relations, context, present)
-        alpha = float(getattr(self.args, 'trust_struct_alpha', 0.5))
-        structural = local.new_tensor([self._structural_index.score(fact, alpha) for fact in facts])
+        path, rule = entities.new_tensor([self._structural_index.components(fact) for fact in facts]).T
         vectors = residual(tensor, entities, relations)
-        global_score = gaussian_score(vectors, current_ref)
+        parts = {
+            'local': local_score(tensor, entities, relations, context, present),
+            'path': path, 'rule': rule, 'cur': gaussian_score(vectors, current_ref),
+        }
         if self._historical_reference is not None:
-            beta = float(getattr(self.args, 'trust_global_beta', 0.5))
-            history_score = gaussian_score(vectors, self._historical_reference)
-            global_score = beta * global_score + (1 - beta) * history_score
+            parts['hist'] = gaussian_score(vectors, self._historical_reference)
+        return parts
+
+    def _fuse_evidence(self, parts):
+        local = parts['local']
+        structural = torch.lerp(parts['rule'], parts['path'], self.w_s.sigmoid())
+        global_score = parts['cur']
+        if 'hist' in parts:
+            global_score = torch.lerp(parts['hist'], global_score, self.w_g.sigmoid())
         evidence = dict(zip(self.EVIDENCE_CHANNELS, (local, structural, global_score)))
         return (local + structural + global_score) / 3, evidence
+
+    def multi_scale_verification(self, triples):
+        if len(triples) == 0:
+            empty = self.rel_embeddings.new_empty(0)
+            return empty, dict.fromkeys(self.EVIDENCE_CHANNELS, empty)
+        return self._fuse_evidence(self._evidence_components(triples))
 
     def _conflict_triples(self, candidates):
         return [item['old'] for item in candidates], [item['new'] for item in candidates]
@@ -201,7 +199,8 @@ class TrustCKGE(BaseModel):
         old_trust, new_trust = trust[old_ids], trust[new_ids]
         evidence = {name: values[old_ids] for name, values in scales.items()}
         new_evidence = {name: values[new_ids] for name, values in scales.items()}
-        masks = self._trust_action_masks(old_trust, new_trust)
+        historical = self._historical_alternative_mask(candidates, trust.device)
+        masks = self._trust_action_masks(old_trust, new_trust, historical)
         return {
             'old_triples': old_triples,
             'new_triples': new_triples,
@@ -209,6 +208,7 @@ class TrustCKGE(BaseModel):
             'new_trust': new_trust,
             'evidence': evidence,
             'new_evidence': new_evidence,
+            'historical': historical,
             'masks': masks,
         }
 
@@ -229,32 +229,74 @@ class TrustCKGE(BaseModel):
             'new_trust': new_trust,
             'evidence': evidence,
             'new_evidence': new_evidence,
+            'historical': unlearn_old_mask,
             'masks': (retain_mask, unlearn_old_mask, unlearn_new_mask),
         }
 
     @torch.no_grad()
-    def _prepare_conflict_batch(self, anchors):
-        conflicts = self.conflict_discovery()
-        groups = conflicts.groups_for(anchors)
-        if not groups:
-            return None
-        k = (self._trust_scu_topk() or None) if self._trust_unlearning_weight() else 0
+    def _plan_snapshot(self, conflicts):
+        groups = conflicts.groups_for(conflicts.fresh)
+        k = self._trust_scu_topk() if self._trust_unlearning_weight() else 0
         if self._ablation_wo_mcv():
-            candidates, removed, _ = conflicts.topk_historical_alternatives(groups, k)
+            candidates, removed = conflicts.topk_historical_alternatives(groups, k)
             score_cache = None
         else:
-            facts = list(dict.fromkeys(fact for _, _, alternatives in groups for fact in alternatives))
-            ids = {fact: idx for idx, fact in enumerate(facts)}
-            trust, evidence = self.multi_scale_verification(facts)
-            trust_by_fact = dict(zip(facts, trust.tolist()))
-            candidates, removed, _ = conflicts.topk_unlearnable(
-                groups, trust_by_fact, self._trust_threshold(), self._trust_delta(), k,
-            )
+            # CAR also needs scores for retained facts outside the conflict set.
+            snapshot = self.kg.snapshots[self.args.snapshot]
+            current = list(map(tuple, snapshot.train_new))
+            facts = dict.fromkeys(current)
+            for _, _, matches in groups:
+                facts.update(dict.fromkeys(matches))
+            if not facts:
+                return {}, set(), None
+            facts = list(facts)
+            ids = {x: i for i, x in enumerate(facts)}
+            chunks = defaultdict(list)
+            for start in range(0, len(facts), 16384):
+                for key, value in self._evidence_components(facts[start:start + 16384]).items():
+                    chunks[key].append(value)
+            parts = {key: torch.cat(values) for key, values in chunks.items()}
+            trust, evidence = self._fuse_evidence(parts)
             score_cache = ids, trust, evidence, None
+            trust_by_fact = dict(zip(facts, trust.tolist()))
+            tau, delta = self._trust_threshold(), self._trust_delta()
+            # Only a matching new query can revisit a previous suppression.
+            for _, anchors, matches in groups:
+                if self.suppressed_facts and any(isfinite(trust_by_fact[x]) for x in anchors):
+                    self.suppressed_facts.difference_update(
+                        x for x in matches if isfinite(trust_by_fact[x])
+                    )
+            candidates, removed = conflicts.topk_unlearnable(
+                groups, trust_by_fact, tau, delta, k,
+            )
+            if not self._ablation_wo_ca_mae():
+                # The same retained rows index the graph and its detached CAR inputs.
+                keep = self._retained_mask(removed, trust.device)
+                rows = torch.tensor([ids[x] for x in current], device=trust.device)[keep]
+                mask = keep.repeat(2)
+                self._car_inputs = (snapshot.edge_index[:, mask], snapshot.edge_type[mask],
+                                    {key: value[rows] for key, value in parts.items()})
         self.suppressed_facts.update(removed)
+        by_anchor = defaultdict(list)
+        for pair in candidates:
+            by_anchor[pair['new']].append(pair)
+        return by_anchor, removed, score_cache
+
+    @torch.no_grad()
+    def _prepare_conflict_batch(self, anchors):
+        conflicts = self.conflict_discovery()
+        if self._snapshot_plan is None:
+            self._snapshot_plan = self._plan_snapshot(conflicts)
+        by_anchor, removed, score_cache = self._snapshot_plan
+        if not removed:
+            return None
+        if self._trust_unlearning_weight() and self._trust_scu_topk() == 0:
+            # Unlimited mode streams eligible pairs instead of materializing the full product.
+            candidates = list(self._active_conflict_pairs(conflicts, conflicts.groups_for(anchors), score_cache))
+        else:
+            candidates = [c for x in dict.fromkeys(map(tuple, anchors)) for c in by_anchor.get(x, ())]
         batch = self._verify_conflict_batch(candidates, score_cache)
         batch['removed_triples'] = removed
-        batch['historical'] = self._historical_alternative_mask(candidates, self.args.device)
         return batch
 
     def _active_conflict_pairs(self, conflicts, groups, score_cache):
@@ -284,9 +326,12 @@ class TrustCKGE(BaseModel):
             for weights in (old_counts, new_counts):
                 index = torch.tensor([ids[fact] for fact in weights], dtype=torch.long, device=trust.device)
                 multiplicity = trust.new_tensor(list(weights.values()))
-                means.append(((multiplicity / count) @ values[index]).tolist())
+                rows = values[index]
+                valid_count = multiplicity @ torch.isfinite(rows).to(rows.dtype)
+                means.append(((multiplicity @ rows.nan_to_num()) / valid_count).tolist())
         for prefix, row in zip(('', 'new_'), means):
-            summary.update({prefix + name + '_mean': value for name, value in zip(names, row)})
+            summary.update({prefix + name + '_mean': value for name, value in zip(names, row)
+                            if isfinite(value)})
         return summary
 
     def selective_unlearning_loss(self, batch):
@@ -304,6 +349,10 @@ class TrustCKGE(BaseModel):
             loss = loss + penalties[~old_fact_loses].mean()
         return loss
 
+    def _retained_mask(self, removed, device):
+        return torch.tensor([tuple(x) not in removed for x in self.kg.snapshots[self.args.snapshot].train_new],
+                            dtype=torch.bool, device=device)
+
     def _conflict_aware_mae_edges(self, edge_index, edge_type, conflict_batch=None):
         if conflict_batch is None or self._ablation_wo_ca_mae() or edge_type.numel() == 0:
             return edge_index, edge_type
@@ -312,10 +361,7 @@ class TrustCKGE(BaseModel):
         if not removed_triples:
             return edge_index, edge_type
 
-        keep_forward = [tuple(fact) not in removed_triples
-                        for fact in self.kg.snapshots[self.args.snapshot].train_new]
-        keep_forward = torch.tensor(keep_forward, dtype=torch.bool, device=edge_type.device)
-        keep_mask = torch.cat([keep_forward, keep_forward], dim=0)
+        keep_mask = self._retained_mask(removed_triples, edge_type.device).repeat(2)
         return edge_index[:, keep_mask], edge_type[keep_mask]
 
     def _triple_distance(self, triples):
@@ -355,11 +401,13 @@ class TrustCKGE(BaseModel):
         return torch.tensor([item['alternative_is_historical'] for item in candidates],
                             dtype=torch.bool, device=device)
 
-    def _trust_action_masks(self, old_trust, new_trust):
+    def _trust_action_masks(self, old_trust, new_trust, historical):
         tau, delta = self._trust_threshold(), self._trust_delta()
+        valid = torch.isfinite(old_trust) & torch.isfinite(new_trust)
+        eligible = valid & (historical | (old_trust < tau) | (new_trust < tau))
         gap = new_trust - old_trust
-        alternative_loses = (new_trust > tau) & (gap > delta)
-        anchor_loses = (old_trust > tau) & (-gap > delta) & (new_trust < tau)
+        alternative_loses = eligible & (new_trust > tau) & (gap > delta)
+        anchor_loses = eligible & (old_trust > tau) & (-gap > delta) & (new_trust < tau)
         return ~(alternative_loses | anchor_loses), alternative_loses, anchor_loses
 
     def _trust_threshold(self):
@@ -369,7 +417,7 @@ class TrustCKGE(BaseModel):
         return float(getattr(self.args, 'trust_delta', 0.1))
 
     def _trust_scu_topk(self):
-        k = int(getattr(self.args, 'trust_scu_topk', 0))
+        k = int(getattr(self.args, 'trust_scu_topk', DEFAULT_SCU_TOPK))
         if k < 0:
             raise ValueError('SCU Top-k must be non-negative')
         return k
@@ -382,7 +430,6 @@ class TrustCKGE(BaseModel):
     def _trust_unlearning_margin(self):
         return float(getattr(self.args, 'trust_unlearn_margin', 0.3))
 
-
     def _ablation_wo_sku(self):
         return getattr(self.args, 'ablation_wo_sku', 'False') == 'True'
 
@@ -391,7 +438,6 @@ class TrustCKGE(BaseModel):
 
     def _ablation_wo_ca_mae(self):
         return getattr(self.args, 'ablation_wo_ca_mae', 'False') == 'True'
-
 
     def verify_case_candidate(self, candidate):
         '''
@@ -447,52 +493,6 @@ class TrustCKGE(BaseModel):
             'topk': top_indices,
         }
 
-    def explain_conflicts(self, max_items=20):
-        candidates = self.conflict_discovery()
-        if len(candidates) == 0:
-            return []
-        selected = candidates[:max_items]
-        with torch.no_grad():
-            batch = self._verify_conflict_batch(selected)
-            old_trust, new_trust = batch['old_trust'], batch['new_trust']
-            evidence, new_evidence = batch['evidence'], batch['new_evidence']
-            _, unlearn_old_mask, unlearn_new_mask = batch['masks']
-            old_trust_values = old_trust.detach().cpu().tolist()
-            new_trust_values = new_trust.detach().cpu().tolist()
-            local = evidence['local'].detach().cpu().tolist()
-            struct = evidence['struct'].detach().cpu().tolist()
-            global_score = evidence['global'].detach().cpu().tolist()
-            new_local = new_evidence['local'].detach().cpu().tolist()
-            new_struct = new_evidence['struct'].detach().cpu().tolist()
-            new_global = new_evidence['global'].detach().cpu().tolist()
-            unlearn_old_values = unlearn_old_mask.detach().cpu().tolist()
-            unlearn_new_values = unlearn_new_mask.detach().cpu().tolist()
-
-        explanations = []
-        for idx, item in enumerate(selected):
-            action = 'retain'
-            if unlearn_old_values[idx]:
-                action = 'unlearn_old' if item['alternative_is_historical'] else 'unlearn_new'
-            elif unlearn_new_values[idx]:
-                action = 'unlearn_new'
-            explanations.append({
-                'old': item['old'],
-                'new': item['new'],
-                'constraint': item['constraint'],
-                'alternative_is_historical': item['alternative_is_historical'],
-                'old_trust': old_trust_values[idx],
-                'new_trust': new_trust_values[idx],
-                'action': action,
-                'local': local[idx],
-                'struct': struct[idx],
-                'global': global_score[idx],
-                'new_local': new_local[idx],
-                'new_struct': new_struct[idx],
-                'new_global': new_global[idx],
-                'unlearn': action in ['unlearn_old', 'unlearn_new'],
-            })
-        return explanations
-
     @torch.no_grad()
     def evaluate_trust_metrics(self):
         self._verification_context = None
@@ -519,8 +519,7 @@ class TrustCKGE(BaseModel):
                 agreement = torch.where(old_loses, d_new < d_old, d_old < d_new)
                 agreements += int(agreement.sum().item())
                 removed.update(self._unlearned_triples(batch))
-                historical = self._historical_alternative_mask(chunk, active.device)
-                old_count = int((unlearn_old & historical).sum().item())
+                old_count = int((unlearn_old & batch['historical']).sum().item())
                 metrics['unlearn_old'] += old_count
                 metrics['unlearn_new'] += int(active.sum().item()) - old_count
         unlearn = metrics['unlearn_old'] + metrics['unlearn_new']
@@ -575,9 +574,21 @@ class TrustCKGE(BaseModel):
 class TransE(TrustCKGE):
     def car_loss(self, conflict_batch=None):
         snapshot = self.kg.snapshots[self.args.snapshot]
-        edges = self._conflict_aware_mae_edges(snapshot.edge_index, snapshot.edge_type, conflict_batch)
+        weights = None
+        if not self._ablation_wo_ca_mae() and not self._ablation_wo_mcv():
+            conflicts = self.conflict_discovery()
+            if self._snapshot_plan is None:
+                self._snapshot_plan = self._plan_snapshot(conflicts)
+        if self._car_inputs is not None:
+            edge_index, edge_type, parts = self._car_inputs
+            trust, _ = self._fuse_evidence(parts)
+            # Forward and inverse edges share the original fact's trust.
+            weights = trust.masked_fill(~torch.isfinite(trust), -torch.inf).exp().repeat(2)
+        else:
+            edge_index, edge_type = self._conflict_aware_mae_edges(
+                snapshot.edge_index, snapshot.edge_type, conflict_batch)
         entities, relations = self.embedding('Train')
-        entity_recon, relation_recon = self.gcn(entities, relations, *edges)
+        entity_recon, relation_recon = self.gcn(entities, relations, edge_index, edge_type, relation_weight=weights)
         return (
             (entity_recon - entities).square().sum(dim=1).mean()
             + (relation_recon - relations).square().sum(dim=1).mean()

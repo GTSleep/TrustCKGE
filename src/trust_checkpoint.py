@@ -1,6 +1,6 @@
 """TrustCKGE checkpoint metadata shared by training and case export."""
 
-EVIDENCE_VERSION = 2
+EVIDENCE_VERSION = 3
 CASE_SETTINGS = (
     'emb_dim', 'num_layer', 'trust_threshold', 'trust_delta', 'trust_struct_alpha',
     'trust_global_beta', 'trust_path_length', 'trust_path_budget', 'trust_rule_confidence',

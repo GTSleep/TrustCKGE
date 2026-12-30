@@ -7,15 +7,6 @@ import torch.nn.functional as F
 EVIDENCE_CHUNK_SIZE = 8192
 
 
-def triple_tensor(facts, device):
-    return torch.as_tensor(facts, dtype=torch.long, device=device).reshape(-1, 3)
-
-
-def training_edges(triples):
-    h, r, t = triples.T
-    return torch.stack((torch.cat((h, t)), torch.cat((t, h)))), torch.cat((r, r + 1))
-
-
 def local_context(triples, entities, relations):
     outgoing, incoming = torch.zeros_like(entities), torch.zeros_like(entities)
     for h, r, t in (chunk.T for chunk in triples.split(EVIDENCE_CHUNK_SIZE)):
@@ -34,14 +25,14 @@ def local_score(triples, entities, relations, context, present):
     included = present[:, None]
     head_context = outgoing[h] - included * head_estimate
     tail_context = incoming[t] - included * tail_estimate
-    head_valid = head_degree[h] > present.long()
-    tail_valid = tail_degree[t] > present.long()
+    head_valid = (head_degree[h] > present.long()) & head_estimate.any(1) & head_context.any(1)
+    tail_valid = (tail_degree[t] > present.long()) & tail_estimate.any(1) & tail_context.any(1)
     # Cosine is invariant to scaling, so the leave-one-out sums equal their means here.
     head_cos = F.cosine_similarity(head_estimate, head_context)
     tail_cos = F.cosine_similarity(tail_estimate, tail_context)
     directions = head_valid.long() + tail_valid.long()
     cosine = (head_cos * head_valid + tail_cos * tail_valid) / directions.clamp_min(1)
-    return ((1 + cosine) / 2).clamp(0, 1)
+    return ((1 + cosine) / 2).clamp(0, 1).masked_fill(directions == 0, torch.nan)
 
 
 def residual(triples, entities, relations):
@@ -155,11 +146,10 @@ class StructuralEvidence:
             self.rule_tails[key] = scores
         return self.rule_tails[key]
 
-    def score(self, fact, alpha):
+    def components(self, fact):
         if fact not in self.scores:
             h, r, t = fact
             path = self._path_count(fact) / self.path_budget
             rule = self._rule_scores(h, r).get(t, 0.0)
             self.scores[fact] = path, rule
-        path, rule = self.scores[fact]
-        return alpha * path + (1 - alpha) * rule
+        return self.scores[fact]

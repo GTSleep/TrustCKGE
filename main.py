@@ -11,8 +11,6 @@ from src.data_load.KnowledgeGraph import KnowledgeGraph
 import shutil
 import csv
 from datetime import datetime
-
-
 # os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
 
 
@@ -33,7 +31,7 @@ class experiment():
         self.kg = KnowledgeGraph(args)
 
         '''3. create model and optimizer'''
-        self.model, self.optimizer = self.create_model()
+        self.model, self.fusion_optimizer = self.create_model()
         self.efficiency_records = []
         self.inference_records = []
 
@@ -48,21 +46,29 @@ class experiment():
             raise ValueError('This codebase now supports only CKGE_name=TrustCKGE.')
         model = TrustCKGE_TransE(self.args, self.kg)
         model.to(self.args.device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=float(self.args.learning_rate), weight_decay=self.args.l2)
+        optimizer = torch.optim.Adam((model.w_s, model.w_g), lr=float(self.args.learning_rate))
         return model, optimizer
 
-    def reset_model(self, model=False, optimizer=False):
-        '''
-        Reset the model or optimizer
-        :param model: If True: reset the model
-        :param optimizer: If True: reset the optimizer
-        '''
-        if model:
-            self.model, self.optimizer = self.create_model()
+    def _snapshot_trainer(self):
+        # Only embedding gradients are cleared and applied at each batch.
+        self.fusion_optimizer.zero_grad(set_to_none=True)
+        embeddings = (p for p in self.model.parameters()
+                      if p.requires_grad and p is not self.model.w_s and p is not self.model.w_g)
+        optimizer = torch.optim.Adam(embeddings, lr=self.args.learning_rate, weight_decay=self.args.l2)
+        return Trainer(self.args, self.kg, self.model, optimizer)
 
-        if optimizer:
-            self.optimizer = torch.optim.Adam(self.model.parameters(), lr=float(self.args.learning_rate),
-                                              weight_decay=self.args.l2)
+    def _finish_snapshot(self, trainer):
+        path = os.path.join(self.args.save_path, f'{self.args.snapshot}model_best.tar')
+        checkpoint = self.load_checkpoint(path)
+        params = [p for p in (self.model.w_s, self.model.w_g) if p.grad is not None]
+        if not params or not trainer.batch_count:
+            return
+        for p in params:
+            p.grad.div_(trainer.batch_count)
+        self.fusion_optimizer.step()
+        self.fusion_optimizer.zero_grad(set_to_none=True)
+        checkpoint['state_dict'] = self.model.state_dict()
+        torch.save(checkpoint, path)
 
     def _profile_enabled(self):
         return str(getattr(self.args, 'profile_efficiency', 'True')) == 'True'
@@ -187,27 +193,13 @@ class experiment():
         self.args.logger.info(log_msg)
         self._write_efficiency_csv(summary, all_records)
 
-    def init_train(self):
-        '''
-        Training process
-        :return: training time
-        '''
-        self._cuda_synchronize()
-        start_time = time.time()
-        print("Start Training ===============================>")
+    def _train_epochs(self, trainer):
+        self.args.logger.info('Start training =============================')
         self.best_valid = float('-inf')
         self.stop_epoch = 0
-
-        optimizer = torch.optim.Adam(filter(lambda p: p.requires_grad, self.model.parameters()),
-                                     lr=self.args.learning_rate, weight_decay=self.args.l2)
-        trainer = Trainer(self.args, self.kg, self.model, optimizer)
-
-        '''Training iteration'''
         for epoch in range(int(self.args.epoch_num)):
             self.args.epoch = epoch
-            '''training'''
             _, valid_res = trainer.run_epoch()
-            '''early stop'''
             if self.best_valid < valid_res[self.args.valid_metrics]:
                 self.best_valid = valid_res[self.args.valid_metrics]
                 self.stop_epoch = max(0, self.stop_epoch - 5)
@@ -216,85 +208,78 @@ class experiment():
                 self.stop_epoch += 1
                 if self.stop_epoch >= self.args.patience:
                     self.args.logger.info(
-                        'Early Stopping! Snapshot:{} Epoch: {} Best Results: {}'.format(self.args.snapshot, epoch,
-                                                                                        round(self.best_valid * 100,
-                                                                                              3)))
+                        'Early Stopping! Snapshot:%s Epoch: %s Best Results: %s',
+                        self.args.snapshot, epoch, round(self.best_valid * 100, 3),
+                    )
                     break
             self.args.logger.info(
                 'Snapshot:%s\tEpoch:%s\tMRR:%s\tHits@10:%s\tBest:%s',
-                self.args.snapshot, epoch, round(valid_res['mrr'] * 100, 2),
-                round(valid_res['hits10'] * 100, 2), round(self.best_valid * 100, 2),
+                self.args.snapshot, epoch, round(valid_res['mrr'] * 100, 3),
+                round(valid_res['hits10'] * 100, 3), round(self.best_valid * 100, 3),
             )
+
+    def init_train(self):
+        self._cuda_synchronize()
+        start_time = time.time()
+        trainer = self._snapshot_trainer()
+        self._train_epochs(trainer)
         self._cuda_synchronize()
         end_time = time.time()
-
-        best_checkpoint = os.path.join(self.args.save_path, '0model_best.tar')
-        self.load_checkpoint(best_checkpoint)
+        
+        self._finish_snapshot(trainer)
         if self.args.Parameter_cut == 'True':
             self.model.store_gcn_embedding()
         self.log_trust_metrics()
         training_time = end_time - start_time
         return training_time
+    
+    @torch.no_grad()
+    def _forward_transfer_mrr(self):
+        # Test normally sees the expanded table only after combine(), at the end of training.
+        model = self.model
+        history = model.ent_embeddings_list
+        was_training, was_valid = model.training, self.args.valid
+        cut = self.args.Parameter_cut == 'True'
+        model.ent_embeddings_list = torch.nn.ParameterList([*history, model.expand_ent_embeddings])
+        if cut:
+            # The new table still contains all entities before parameter pruning.
+            model.valid_vectors.append(slice(None))
+            model.unvalid_vectors.append([])
+            model.unvalid_to_oldIndex.append([])
+        try:
+            return self.test()['mrr']
+        finally:
+            model.ent_embeddings_list = history
+            if cut:
+                model.valid_vectors.pop()
+                model.unvalid_vectors.pop()
+                model.unvalid_to_oldIndex.pop()
+            model.train(was_training)
+            self.args.valid = was_valid
 
     def expand_train(self, ss_id):
-        # start_time = time.time()
-        logging.info("Start Expand Training ===============================>")
-        self.best_valid = float('-inf')
-        self.stop_epoch = 0
-
-        # self.model.open_parameters()
         self.model.init_expanded_parameters()
-
         self.model.isolate_parameters()
-
-        optimizer = torch.optim.Adam(filter(lambda p: p.requires_grad, self.model.parameters()),
-                                     lr=self.args.learning_rate, weight_decay=self.args.l2)
-        trainer = Trainer(self.args, self.kg, self.model, optimizer)
-
+        before_mrr = self._forward_transfer_mrr()
+        self._reset_cuda_peak_memory()
+        trainer = self._snapshot_trainer()
         self._cuda_synchronize()
         start_time = time.time()
-        print("-" * 10 + "in train epochs" + "-" * 10)
-
-        for epoch in range(int(self.args.epoch_num)):
-            self.args.epoch = epoch
-            '''training'''
-            _, valid_res = trainer.run_epoch()
-            if self.best_valid < valid_res[self.args.valid_metrics]:
-                self.best_valid = valid_res[self.args.valid_metrics]
-                self.stop_epoch = max(0, self.stop_epoch - 5)
-                self.save_model(is_best=True)
-            else:
-                self.stop_epoch += 1
-                # self.save_model()
-                # patience default 3
-                if self.stop_epoch >= self.args.patience:
-                    self.args.logger.info(
-                        'Early Stopping! Snapshot:{} Epoch: {} Best Results: {}'.format(self.args.snapshot, epoch,
-                                                                                        round(self.best_valid * 100,
-                                                                                              3)))
-                    break
-            self.args.logger.info(
-                'Snapshot:%s\tEpoch:%s\tMRR:%s\tHits@10:%s',
-                self.args.snapshot, epoch, round(valid_res['mrr'] * 100, 2),
-                round(valid_res['hits10'] * 100, 2),
-            )
+        self._train_epochs(trainer)
         self._cuda_synchronize()
         end_time = time.time()
         training_time = end_time - start_time
 
-        best_checkpoint = os.path.join(self.args.save_path, str(ss_id) + 'model_best.tar')
-        self.load_checkpoint(best_checkpoint)
+        self._finish_snapshot(trainer)
         self.log_trust_metrics()
-
+        
         if self.args.Parameter_cut == 'True':
             self.model.store_gcn_embedding()
             self.model.parameter_cut()
 
         self.model.combine()
-
-        # self.save_model()
-        return training_time
-
+        return training_time, before_mrr
+    
     def test(self):
         tester = Tester(self.args, self.kg, self.model)
         res = tester.test()
@@ -306,7 +291,10 @@ class experiment():
         if not hasattr(self.model, 'evaluate_trust_metrics'):
             return
         metrics = self.model.evaluate_trust_metrics()
-        self.args.logger.info('TrustCKGE Metrics Snapshot:{}\t{}'.format(self.args.snapshot, metrics))
+        self.args.logger.info(
+            'TrustCKGE Metrics Snapshot:%s\t%s', self.args.snapshot, metrics,
+            extra={'file_only': True},
+        )
 
     def prepare(self):
         '''
@@ -372,6 +360,7 @@ class experiment():
         file_handler.setFormatter(formatter)
         console_handler = logging.StreamHandler(sys.stdout)
         console_handler.formatter = console_formatter
+        console_handler.addFilter(lambda record: not getattr(record, 'file_only', False))
         logger.addHandler(file_handler)
         logger.addHandler(console_handler)
         logger.setLevel(logging.INFO)
@@ -401,12 +390,13 @@ class experiment():
         snapshot_metrics = []
         test_results = []
         training_times = []
+        before_mrr, first_mrr = [], []
         metric_columns = {'mrr': 'MRR', 'hits1': 'Hits@1', 'hits3': 'Hits@3',
                           'hits5': 'Hits@5', 'hits10': 'Hits@10'}
 
         '''training process'''
         for ss_id in range(int(self.args.snapshot_num)):
-
+                
             self.args.snapshot = ss_id  # the training snapshot
             self.args.snapshot_test = ss_id
 
@@ -419,10 +409,9 @@ class experiment():
                     training_time = 0
                 else:
                     training_time = self.init_train()
-            elif ss_id > 0:
-                training_time = self.expand_train(ss_id)
             else:
-                training_time = 0
+                training_time, pre_train_mrr = self.expand_train(ss_id)
+                before_mrr.append(pre_train_mrr)
             train_mem = self._cuda_memory_stats_mb()
             self.efficiency_records.append({
                 'phase': 'train',
@@ -443,7 +432,7 @@ class experiment():
 
             '''evaluation'''
             reses = []
-            for test_ss_id in range(ss_id + 1):
+            for test_ss_id in range(ss_id+1):
                 self.args.snapshot_test = test_ss_id  # the testing snapshot
                 self._reset_cuda_peak_memory()
                 self._cuda_synchronize()
@@ -459,42 +448,12 @@ class experiment():
                     'time_sec': inference_time,
                     **infer_mem,
                 })
-                test_res.add_row([test_ss_id, *(f'{res[key]:.4f}' for key in metric_columns)])
+                test_res.add_row([test_ss_id, *(round(res[key], 4) for key in metric_columns)])
                 reses.append(res)
 
             if ss_id == 4 and self.args.visualization == 'True':
-                for index in range(ss_id + 1):
-                    self.args.logger.info('TestSet:{}\tatt_0:{}\tatt_1:{}\tatt_2:{}\tatt_3:{}\tatt_4:{}\t'.format(index,
-                                                                                                                  round(
-                                                                                                                      reses[
-                                                                                                                          index][
-                                                                                                                          'attention'][
-                                                                                                                          0].item(),
-                                                                                                                      3),
-                                                                                                                  round(
-                                                                                                                      reses[
-                                                                                                                          index][
-                                                                                                                          'attention'][
-                                                                                                                          1].item(),
-                                                                                                                      3),
-                                                                                                                  round(
-                                                                                                                      reses[
-                                                                                                                          index][
-                                                                                                                          'attention'][
-                                                                                                                          2].item(),
-                                                                                                                      3),
-                                                                                                                  round(
-                                                                                                                      reses[
-                                                                                                                          index][
-                                                                                                                          'attention'][
-                                                                                                                          3].item(),
-                                                                                                                      3),
-                                                                                                                  round(
-                                                                                                                      reses[
-                                                                                                                          index][
-                                                                                                                          'attention'][
-                                                                                                                          4].item(),
-                                                                                                                      3)))
+                for index in range(ss_id+1):
+                    self.args.logger.info('TestSet:{}\tatt_0:{}\tatt_1:{}\tatt_2:{}\tatt_3:{}\tatt_4:{}\t'.format(index, round(reses[index]['attention'][0].item(), 3), round(reses[index]['attention'][1].item(), 3), round(reses[index]['attention'][2].item(), 3), round(reses[index]['attention'][3].item(), 3), round(reses[index]['attention'][4].item(), 3)))
 
             '''record all results'''
             self.args.logger.info('\n%s', test_res)
@@ -503,21 +462,27 @@ class experiment():
             '''record report results'''
             whole_mrr, whole_hits1, whole_hits3, whole_hits10 = self.get_report_result(reses)
             current = reses[-1]
+            first_mrr.append(current['mrr'])
             snapshot_metrics.append((ss_id, whole_mrr, whole_hits10, current['mrr'], current['hits10']))
             report_results.add_row([
-                ss_id, f'{training_time:.4f}',
-                *(f'{score:.3f}' for score in (whole_mrr, whole_hits1, whole_hits3, whole_hits10)),
+                ss_id, training_time,
+                *(round(score, 3) for score in (whole_mrr, whole_hits1, whole_hits3, whole_hits10)),
             ])
             training_times.append(training_time)
 
             '''prepare next snapshot'''
             if self.args.snapshot < int(self.args.snapshot_num) - 1:
                 self.next_snapshot_setting()
-                self.reset_model(optimizer=True)
-        self.args.logger.info('Final Result:\n%s', '\n\n'.join(test_results))
+        self.args.logger.info('Final Result:\n[%s]', ', '.join(test_results))
         self.args.logger.info('Report Result:\n%s', report_results)
         self.args.logger.info('Sum_Training_Time:%s', sum(training_times))
         self.args.logger.info('Every_Training_Time:%s', training_times)
+        if before_mrr:
+            self._log_transfer_metrics(before_mrr, first_mrr[:-1], [res['mrr'] for res in reses[:-1]])
+        else:
+            self.args.logger.info('Forward transfer: N/A Backward transfer: N/A')
+            self.args.logger.info('Forgetting Rate (FR): N/A')
+            self.args.logger.info('Retention Rate (RR): N/A')
         self._log_efficiency_summary(training_times)
         all_num = 0
         unvalid_num = 0
@@ -525,13 +490,20 @@ class experiment():
             for ss_id in range(int(self.args.snapshot_num)):
                 all_num += self.kg.snapshots[ss_id].num_ent
                 unvalid_num += len(self.model.unvalid_vectors[ss_id])
-
-                self.args.logger.info(
-                    'threshold:{}, preview:{}, after:{}, ratio:{}'.format(self.args.threshold, all_num,
-                                                                          all_num - unvalid_num,
-                                                                          round((all_num - unvalid_num) / all_num, 3)))
+        
+                self.args.logger.info('threshold:{}, preview:{}, after:{}, ratio:{}'.format(self.args.threshold,all_num,all_num - unvalid_num,round((all_num - unvalid_num)/all_num, 3)))
 
         self._write_snapshot_metrics(snapshot_metrics)
+
+    def _log_transfer_metrics(self, before_mrr, first_mrr, final_mrr):
+        # FWT excludes the first snapshot; BWT, FR and RR exclude the last.
+        count = len(before_mrr)
+        fwt = sum(before_mrr) / count
+        bwt = round(sum(last - first for first, last in zip(first_mrr, final_mrr)) / count, 4)
+        rr = sum(last / first if first else 0.0 for first, last in zip(first_mrr, final_mrr)) / count
+        self.args.logger.info('Forward transfer: %.4f Backward transfer: %.4f', fwt, bwt or 0.0)
+        self.args.logger.info('Forgetting Rate (FR): %.4f', -bwt or 0.0)
+        self.args.logger.info('Retention Rate (RR): %.4f', rr)
 
     def _write_snapshot_metrics(self, metrics):
         metadata = [
@@ -583,8 +555,7 @@ class experiment():
         checkpoint_dict['trust_settings'] = {name: getattr(self.args, name) for name in RUN_SETTINGS}
         checkpoint_dict['suppressed_facts'] = sorted(self.model.suppressed_facts)
         checkpoint_dict['epoch_id'] = self.args.epoch
-        out_tar = os.path.join(self.args.save_path,
-                               str(self.args.snapshot) + 'checkpoint-{}.tar'.format(self.args.epoch))
+        out_tar = os.path.join(self.args.save_path, str(self.args.snapshot) + 'checkpoint-{}.tar'.format(self.args.epoch))
         torch.save(checkpoint_dict, out_tar)
         if is_best:
             best_path = os.path.join(self.args.save_path, str(self.args.snapshot) + 'model_best.tar')
@@ -598,10 +569,10 @@ class experiment():
             state = checkpoint['state_dict']
             require_evidence_version(state, f'Checkpoint {input_file}')
             self.model.load_state_dict(state, strict=False)
-            self.model.suppressed_facts.update(checkpoint.get('suppressed_facts', ()))
+            self.model.suppressed_facts = set(checkpoint.get('suppressed_facts', ()))
+            return checkpoint
         else:
             logging.info('=> no checkpoint found at \'{}\''.format(input_file))
-
 
 # Press the green button in the gutter to run the script.
 if __name__ == '__main__':

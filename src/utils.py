@@ -1,23 +1,15 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 import logging
-import time
+import os
 import random
-from prettytable import PrettyTable
-from torch.nn.init import xavier_normal_
-from torch.nn import Parameter
+import sys
+import time
+
 import numpy as np
-from copy import deepcopy
-import sys, os
-from torch.backends import cudnn
+import torch
+from prettytable import PrettyTable
 
-
-def get_param(shape):
-    '''create learnable parameters'''
-    param = Parameter(torch.Tensor(*shape)).double()
-    xavier_normal_(param.data)
-    return param
+# The training entry points import these names from src.utils.
+__all__ = ['logging', 'os', 'sys', 'time', 'torch', 'PrettyTable', 'same_seeds']
 
 
 def same_seeds(seed):
@@ -31,6 +23,7 @@ def same_seeds(seed):
     np.random.seed(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
+
 
 def load_fact(path):
     '''
@@ -47,7 +40,10 @@ def load_fact(path):
     return facts
 
 
-def build_edge_index(s, o):
-    '''build edge_index using subject and object entity'''
-    index = [s + o, o + s]
-    return torch.LongTensor(index)
+def triple_tensor(facts, device):
+    return torch.as_tensor(facts, dtype=torch.long, device=device).reshape(-1, 3)
+
+
+def training_edges(triples):
+    h, r, t = triples.T
+    return torch.stack((torch.cat((h, t)), torch.cat((t, h)))), torch.cat((r, r + 1))

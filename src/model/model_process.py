@@ -1,105 +1,72 @@
-from ..utils import *
-from ..data_load.data_loader import *
-from torch.utils.data import Dataset
+import torch
 from torch.utils.data import DataLoader
-from torch import tensor, from_numpy, no_grad, save, load, arange
-from torch.autograd import Variable
 
-class TrainBatchProcessor():
+from ..data_load.data_loader import TestDataset, TrainDatasetMarginLoss
+
+
+class TrainBatchProcessor:
     def __init__(self, args, kg):
         self.args = args
-        self.kg = kg  # information of snapshot sequence
-        '''prepare data'''
-        self.dataset = TrainDatasetMarginLoss(args, kg)
-        self.data_loader = DataLoader(self.dataset,
-                                      shuffle=True,
-                                      batch_size=int(self.args.batch_size),
-                                      collate_fn=self.dataset.collate_fn,
-                                      generator=torch.Generator().manual_seed(int(args.seed)),  # use seed generator
-                                      pin_memory=True)
+        self.data_loader = DataLoader(
+            TrainDatasetMarginLoss(args, kg),
+            shuffle=True,
+            batch_size=int(args.batch_size),
+            collate_fn=TrainDatasetMarginLoss.collate_fn,
+            generator=torch.Generator().manual_seed(int(args.seed)),
+            pin_memory=True,
+        )
 
     def process_epoch(self, model, optimizer):
         model.train()
-        '''Start training'''
         total_loss = 0.0
-        for idx_b, batch in enumerate(self.data_loader):
-            '''get loss'''
-            bh, br, bt, by = batch
+        for batch in self.data_loader:
             optimizer.zero_grad()
-            batch_loss = model.loss(bh.to(self.args.device),
-                                       br.to(self.args.device),
-                                       bt.to(self.args.device),
-                                       by.to(self.args.device) if by is not None else by).float()
-
-            '''update'''
+            batch_loss = model.loss(*(value.to(self.args.device) for value in batch)).float()
             batch_loss.backward()
             optimizer.step()
             total_loss += batch_loss.item()
-            # '''post processing'''
-            # model.epoch_post_processing(bh.size(0))
         return total_loss
 
 
-class DevBatchProcessor():
+class DevBatchProcessor:
     def __init__(self, args, kg):
         self.args = args
-        self.kg = kg  # information of snapshot sequence
-        self.batch_size = 100
-        '''prepare data'''
-        self.dataset = TestDataset(args, kg)
-        self.data_loader = DataLoader(self.dataset,
-                                      shuffle=False,
-                                      batch_size=self.batch_size,
-                                      collate_fn=self.dataset.collate_fn,
-                                      generator=torch.Generator().manual_seed(int(args.seed)),
-                                      pin_memory=True)
+        self.data_loader = DataLoader(
+            TestDataset(args, kg),
+            batch_size=100,
+            generator=torch.Generator().manual_seed(int(args.seed)),
+            pin_memory=True,
+        )
 
+    @torch.no_grad()
     def process_epoch(self, model):
         model.eval()
-        num = 0
-        results = dict()
+        results = {}
+        count = 0
         attention_all = 0
-        sr2o = self.kg.snapshots[self.args.snapshot].sr2o_all
-        '''start evaluation'''
-        for step, batch in enumerate(self.data_loader):
-            sub, rel, obj, label = batch
-            sub = sub.to(self.args.device)
-            rel = rel.to(self.args.device)
-            obj = obj.to(self.args.device)
-            label = label.to(self.args.device)
-            num += len(sub)
+        for batch in self.data_loader:
+            sub, rel, obj, label = (value.to(self.args.device) for value in batch)
+            count += len(sub)
             if self.args.valid:
-                stage = 'Valid'
-                pred = model.predict_Valid(sub, rel, stage=stage)
-
+                pred = model.predict_Valid(sub, rel, stage='Valid')
             else:
-                stage = 'Test'
-                pred, attention = model.predict(sub, rel, obj, stage=stage)
-                attention_all += attention
+                pred, attention = model.predict(sub, rel, obj, stage='Test')
+                if self.args.visualization == 'True':
+                    attention_all += attention
 
-            '''link prediction'''             
-
-            b_range = torch.arange(pred.size()[0], device=self.args.device)
-            target_pred = pred[b_range, obj]
-            pred = torch.where(label.byte(), -torch.ones_like(pred) * 10000000, pred)
-
-            pred[b_range, obj] = target_pred
-
-            '''rank all candidate entities'''
-            ranks = 1 + torch.argsort(torch.argsort(pred, dim=1, descending=True), dim=1, descending=False)[
-                b_range, obj]
-            '''get results'''
+            # Filter other true answers, retaining the evaluated target.
+            rows = torch.arange(len(sub), device=self.args.device)
+            label[rows, obj] = False
+            pred.masked_fill_(label, -10000000)
+            ranks = 1 + torch.argsort(torch.argsort(pred, dim=1, descending=True), dim=1)[rows, obj]
             ranks = ranks.float()
-            results['count'] = torch.numel(ranks) + results.get('count', 0.0)
-            results['mr'] = torch.sum(ranks).item() + results.get('mr', 0.0)
-            results['mrr'] = torch.sum(1.0 / ranks).item() + results.get('mrr', 0.0)
-            for k in range(10):
-                results['hits{}'.format(k + 1)] = torch.numel(ranks[ranks <= (k + 1)]) + results.get(
-                    'hits{}'.format(k + 1), 0.0)
-        count = float(results['count'])
-        for key, val in results.items():
-            results[key] = round(val / count, 4)
-        
-        if self.args.visualization == 'True':
-            results['attention'] = attention_all / num
+            results['mr'] = ranks.sum().item() + results.get('mr', 0.0)
+            results['mrr'] = (1.0 / ranks).sum().item() + results.get('mrr', 0.0)
+            for k in range(1, 11):
+                key = f'hits{k}'
+                results[key] = (ranks <= k).sum().item() + results.get(key, 0.0)
+
+        results = {key: round(value / count, 4) for key, value in results.items()}
+        if self.args.visualization == 'True' and not self.args.valid:
+            results['attention'] = attention_all / count
         return results
